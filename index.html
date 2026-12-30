@@ -308,6 +308,8 @@
 <script>
 const SUPABASE_URL = "https://vdrjnbiyxepslxiclpox.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_czTGbYl7EVehRbkjvEwhEw_JPWoH_Nb";
+// Lu avant createClient, qui efface le fragment de l'URL
+let recovering = /type=recovery/.test(window.location.hash);
 const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 const REDIRECT_URL = window.location.href.split("#")[0].split("?")[0];
 
@@ -334,9 +336,9 @@ const screens = {
 };
 function showScreen(name){ Object.values(screens).forEach(s => s.classList.remove("active")); screens[name].classList.add("active"); }
 function initials(name){ return (name || "?").trim().slice(0,2).toUpperCase(); }
-function escapeHtml(str){ const div = document.createElement("div"); div.textContent = str; return div.innerHTML; }
+function escapeHtml(str){ return String(str ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c])); }
 function avatarInnerHtml(profile){
-  if(profile && profile.avatar_url) return `<img src="${profile.avatar_url}" alt="">`;
+  if(profile && profile.avatar_url) return `<img src="${escapeHtml(profile.avatar_url)}" alt="">`;
   return initials(profile ? profile.pseudo : "?");
 }
 function playNotificationSound(){
@@ -456,6 +458,7 @@ document.getElementById("reset-submit").addEventListener("click", async () => {
   const { error } = await supabaseClient.auth.updateUser({ password: p1 });
   if(error){ errEl.textContent = "Erreur : " + error.message; return; }
   errEl.textContent = "";
+  recovering = false;
   const { data: { session } } = await supabaseClient.auth.getSession();
   if(session) await handleSignedIn(session.user.id);
 });
@@ -499,6 +502,7 @@ async function handleSignedIn(userId){
     profile = (await supabaseClient.from("profiles").select("*").eq("id", userId).maybeSingle()).data;
   }
   if(!profile) return;
+  if(recovering) return; // rester sur l'écran « nouveau mot de passe »
   if(!profile.onboarded){
     me = profile;
     showScreen("completeReg");
@@ -509,9 +513,10 @@ async function handleSignedIn(userId){
 }
 
 supabaseClient.auth.onAuthStateChange((event, session) => {
-  if(event === "SIGNED_IN" && session) handleSignedIn(session.user.id);
-  if(event === "PASSWORD_RECOVERY") showScreen("resetPassword");
-  if(event === "SIGNED_OUT"){ me = null; cleanupOnSignOut(); showScreen("login"); }
+  // Supabase réémet SIGNED_IN à chaque retour sur l'onglet : ne rien faire si déjà connecté.
+  if(event === "SIGNED_IN" && session && !(me && me.id === session.user.id)) setTimeout(() => handleSignedIn(session.user.id), 0);
+  if(event === "PASSWORD_RECOVERY"){ recovering = true; showScreen("resetPassword"); }
+  if(event === "SIGNED_OUT"){ me = null; recovering = false; cleanupOnSignOut(); showScreen("login"); }
 });
 
 function cleanupOnSignOut(){
@@ -535,8 +540,8 @@ function startHeartbeat(){
   updateLastSeen();
   clearInterval(heartbeatTimer);
   heartbeatTimer = setInterval(updateLastSeen, 25000);
-  document.addEventListener("visibilitychange", () => { if(document.visibilityState === "visible") updateLastSeen(); });
 }
+document.addEventListener("visibilitychange", () => { if(document.visibilityState === "visible") updateLastSeen(); });
 async function updateLastSeen(){ if(!me) return; await supabaseClient.from("profiles").update({ last_seen_at: new Date().toISOString() }).eq("id", me.id); }
 function formatLastSeen(iso){ if(!iso) return "vu récemment"; return "vu à " + new Date(iso).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"}); }
 
@@ -862,7 +867,7 @@ function renderMessageRow(msg){
       <div class="edit-actions"><button type="button" data-action="save-edit" data-id="${msg.id}" style="background:var(--teal);color:#fff;">✓</button>
       <button type="button" data-action="cancel-edit" data-id="${msg.id}" style="background:#eee;">✕</button></div></div></div></div>`;
   }
-  const imageHtml = msg.image_url ? `<img class="msg-image" src="${msg.image_url}" alt="photo" onclick="window.open('${msg.image_url}','_blank')">` : "";
+  const imageHtml = msg.image_url ? `<img class="msg-image" src="${escapeHtml(msg.image_url)}" alt="photo">` : "";
   const editedLabel = msg.edited_at ? `<span class="edited-label">modifié</span>` : "";
   const canEditDelete = mine && !msg.from_admin;
   const actionsHtml = canEditDelete ? `<div class="msg-actions">${msg.image_url ? "" : `<button type="button" class="msg-action-btn" data-action="edit" data-id="${msg.id}">modifier</button>`}<button type="button" class="msg-action-btn" data-action="delete" data-id="${msg.id}">supprimer</button></div>` : "";
@@ -897,12 +902,14 @@ async function loadMessages(){
   data.forEach(m => messagesCache.set(m.id, m));
   messagesEl.innerHTML = data.map(renderMessageRow).join("");
   scrollToBottom();
-  if(activeConversation.type === "direct") markMessagesAsRead();
+  if(activeConversation.type !== "group") markMessagesAsRead();
 }
 
 async function markMessagesAsRead(){
-  const { error } = await supabaseClient.from("messages").update({ read_at: new Date().toISOString() })
-    .eq("sender_id", activeConversation.peerId).eq("receiver_id", me.id).is("read_at", null).select();
+  let query = supabaseClient.from("messages").update({ read_at: new Date().toISOString() })
+    .eq("receiver_id", me.id).is("read_at", null);
+  query = activeConversation.type === "direct" ? query.eq("sender_id", activeConversation.peerId) : query.eq("from_admin", true);
+  const { error } = await query.select();
   if(error) console.error(error);
 }
 
@@ -928,7 +935,7 @@ function subscribeToMessages(){
       if(messagesEl.querySelector("#chat-empty")) messagesEl.innerHTML = "";
       messagesEl.insertAdjacentHTML("beforeend", renderMessageRow(msg));
       scrollToBottom();
-      if(activeConversation.type === "direct" && msg.sender_id === activeConversation.peerId) markMessagesAsRead();
+      if((activeConversation.type === "direct" && msg.sender_id === activeConversation.peerId) || activeConversation.type === "admin-broadcast") markMessagesAsRead();
       if(activeConversation.type === "group") localStorage.setItem("chatty_group_seen_" + activeConversation.groupId, new Date().toISOString());
     })
     .on("postgres_changes", { event: "UPDATE", schema: "public", table: "messages" }, (payload) => {
@@ -992,6 +999,8 @@ imageInput.addEventListener("change", async () => {
 });
 
 messagesEl.addEventListener("click", async (e) => {
+  const img = e.target.closest("img.msg-image");
+  if(img){ window.open(img.src, "_blank", "noopener"); return; }
   const editBtn = e.target.closest("[data-action='edit']");
   const delBtn = e.target.closest("[data-action='delete']");
   const saveBtn = e.target.closest("[data-action='save-edit']");
@@ -1120,7 +1129,7 @@ async function loadAdminThreadMessages(){
     const mine = adminThreadContext.type === "direct" ? msg.sender_id === adminThreadContext.a : false;
     const time = new Date(msg.created_at).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"});
     const senderName = msg.from_admin ? "🛡 Administration" : nameOf(msg.sender_id);
-    const body = msg.deleted ? "Message supprimé" : (msg.image_url ? `<img class="msg-image" src="${msg.image_url}" alt="photo">` + escapeHtml(msg.content) : escapeHtml(msg.content));
+    const body = msg.deleted ? "Message supprimé" : (msg.image_url ? `<img class="msg-image" src="${escapeHtml(msg.image_url)}" alt="photo">` + escapeHtml(msg.content) : escapeHtml(msg.content));
     return `<div class="bubble-row ${mine ? "me" : "them"}" data-id="${msg.id}"><div class="bubble ${mine ? "me" : "them"} ${msg.deleted ? "deleted" : ""}">
       <span class="sender-label">${escapeHtml(senderName)}</span>${body}
       <div class="meta"><span class="time">${time}</span>${msg.deleted ? "" : `<button class="msg-action-btn" data-admin-del="${msg.id}">supprimer</button>`}</div></div></div>`;
